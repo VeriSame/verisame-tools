@@ -1,0 +1,33 @@
+# Builds llama.cpp's converter (convert_hf_to_gguf.py) from one exact commit, with its Python packages.
+# Used by verify-lineage.sh: original model -> full-precision GGUF.
+# Everything is locked: the base image by digest, Ubuntu packages to one archive snapshot, llama.cpp to one
+# commit, and the Python packages to exact versions and file hashes (requirements.lock, from locks/).
+FROM docker.io/library/ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+ARG LLAMA_COMMIT
+ARG UBUNTU_SNAPSHOT
+# The snapshot server needs HTTPS, but the base image has no certificate store yet. apt still checks every
+# package list against Ubuntu's signing key, the same protection as the plain HTTP mirrors it replaces.
+RUN test -n "$UBUNTU_SNAPSHOT" \
+ && sed -i -e "s#http://archive.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT/#" \
+      -e "s#http://security.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT/#" \
+      /etc/apt/sources.list.d/ubuntu.sources \
+ && echo 'Acquire::https::snapshot.ubuntu.com::Verify-Peer "false";' > /etc/apt/apt.conf.d/50snapshot \
+ && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates git python3 python3-venv
+RUN git init -q /src && cd /src \
+ && git fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_COMMIT" \
+ && git checkout -q FETCH_HEAD \
+ && test "$(git rev-parse HEAD)" = "$LLAMA_COMMIT"
+# The packages llama.cpp lists for this converter, at the exact versions recorded in an earlier run, each
+# checked against its hash. The converter uses the gguf library from the same commit (gguf-py), not the
+# one pip installs.
+COPY requirements.lock /requirements.lock
+RUN python3 -m venv /venv \
+ && /venv/bin/pip install --no-cache-dir --no-deps --require-hashes -r /requirements.lock
+# Record what was used.
+RUN { . /etc/os-release; echo "$PRETTY_NAME"; /venv/bin/python --version; \
+      echo "ubuntu snapshot: $UBUNTU_SNAPSHOT"; \
+      echo "llama.cpp commit: $(git -C /src rev-parse HEAD)"; \
+      echo "converter sha256: $(sha256sum /src/convert_hf_to_gguf.py | cut -d' ' -f1)"; \
+      echo "pip packages:"; /venv/bin/pip freeze; \
+      echo "ubuntu packages:"; dpkg-query -W; } > /environment.txt

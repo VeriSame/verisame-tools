@@ -1,0 +1,27 @@
+# Private by default: ignore everything, then allow only the files listed here.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/verify-gguf.sh
+!/verify-lineage.sh
+!/add-result.py
+!/Containerfile
+!/Containerfile.convert
+!/Containerfile.nemotron
+!/tools/
+/tools/*
+!/tools/ggufcheck.py
+!/tools/count/
+/tools/count/*
+!/tools/count/*.py
+!/models/
+/models/*
+!/models/*.conf
+!/locks/
+/locks/*
+!/locks/*.txt
+!/verification-targets/
+/verification-targets/*
+!/verification-targets/lesson-07-comparison-tests.py
+!/verification-targets/lesson-07-workflow-tests.py
