@@ -36,7 +36,7 @@ def die(message):
 def settings(path):
     """Read a models/*.conf file the same way verify-gguf.sh does: as shell settings."""
     names = "WORK_NAME REPO REVISION NAME QUANTS MODEL_DIR LLAMA_TAG LLAMA_COMMIT SHA256SUMS RECIPE_PATH " \
-            "TARGET_SHA256 ORIG_REPO".split()
+            "TARGET_SHA256 ORIG_REPO DISCLOSED NOT_DISCLOSED NO_IMATRIX IMATRIX_PATH QUANT_SOURCE_TAG".split()
     script = 'set -e; . "$1"; shift; for n in "$@"; do printf "%s\\0" "${!n:-}"; done'
     done = subprocess.run(["bash", "-c", script, "_", str(path), *names], capture_output=True, text=True)
     if done.returncode:
@@ -183,6 +183,13 @@ def write_page(folder, conf, run_dir, moment, entries, facts, method, model_id, 
         f"[Recording: {name[:-5]}](recordings/{name})" for name in casts) + "\n" if casts else ""
     how = {"recipe": "with the compression type of each tensor set one by one",
            "plain": "with llama.cpp's standard settings"}[method]
+    label = "Not disclosed" if conf["NOT_DISCLOSED"] else "Not disclosed, read from the file itself"
+    folder_row = "" if conf["NO_IMATRIX"] else \
+        f"| Calibration file path | `{conf['IMATRIX_PATH']}` |\n" if conf["IMATRIX_PATH"] else \
+        f"| Folder path | `{conf['MODEL_DIR']}` |\n"
+    tag = conf["QUANT_SOURCE_TAG"]
+    source_row = f"| Changed source file | bartowski's own `llama-quant.cpp`, from tag " \
+                 f"[`{tag}`](https://github.com/bartowski1182/quantization-config/tree/{tag}/llama.cpp) |\n" if tag else ""
     page.write_text(f"""# {model}: rebuilt from its published inputs
 
 By Daniel Andrei R. Garcia, working with AI coding agents.\\
@@ -205,9 +212,8 @@ I rebuilt {e0['publisher']}'s compressed files {how}, and compared them with the
 | Repository | [{conf['REPO']}](https://huggingface.co/{conf['REPO']}) |
 | Revision | `{conf['REVISION']}` |
 | llama.cpp | `{conf['LLAMA_TAG']}`, commit `{conf['LLAMA_COMMIT']}` |
-| Folder path | `{conf['MODEL_DIR']}` |
-| Disclosed by the publisher | {e0['disclosed']} |
-| Not disclosed, read from the file itself | {e0['not_disclosed']} |
+{source_row}{folder_row}| Disclosed by the publisher | {e0['disclosed']} |
+| {label} | {e0['not_disclosed']} |
 
 ```text
 {hashes}
@@ -343,6 +349,8 @@ def main():
                 "       Contact the publisher and look into it first. To show it anyway, marked as awaiting review, "
                 "add --mismatch")
         chart = f"{slug(model)}-{slug(quant)}"
+        if any(e["chart"] == chart and e["sha256"] != f["published"][0] for e in listed):
+            chart = f"{slug(publisher)}-{chart}"   # another publisher's copy of the same model
         jobs.append((published, rebuilt, chart, f))
         old = next((e for e in listed if e["sha256"] == f["published"][0]), None)
         if old:
@@ -367,6 +375,8 @@ def main():
         entry["disclosed"] = ", ".join(disclosed)
         entry["not_disclosed"] = "Per-tensor types, folder path" if method == "recipe" and not conf["RECIPE_PATH"] \
             else "Folder path"
+        entry["disclosed"] = conf["DISCLOSED"] or entry["disclosed"]
+        entry["not_disclosed"] = conf["NOT_DISCLOSED"] or entry["not_disclosed"]
         if method == "plain" and f["result"] == "matched" and not conf["RECIPE_PATH"]:
             entry["not_needed"] = "per-tensor types"
         entries.append(entry)

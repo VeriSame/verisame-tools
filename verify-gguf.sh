@@ -75,7 +75,7 @@ setup() {
   echo "== 2/3 Build llama.cpp $LLAMA_TAG in a container"
   local build_file="$PROJECT/Containerfile" context="$WORK/image/context"
   mkdir -p "$context"
-  if [ "${LLAMA_TAG}" = b11845 ]; then
+  if [ "${LLAMA_TAG}" = b11845 ] || [ -n "${QUANT_SOURCE_TAG:-}" ]; then
     build_file="$PROJECT/Containerfile.nemotron"
     cp "$PROJECT/verification-targets/lesson-06/bartowski.cpp" "$context/bartowski.cpp"
   fi
@@ -114,7 +114,7 @@ setup() {
 }
 
 rebuild() {
-  local run="$1" method="$2" dir="$WORK/$1" worst=0 image q file log code args line
+  local run="$1" method="$2" dir="$WORK/$1" worst=0 image q file log code args line input imatrix mounts
   [[ "$run" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "RUN may only have small letters, numbers and dashes"
   [[ "$method" == recipe || "$method" == plain ]] || die "METHOD must be recipe or plain"
   [ -s "$WORK/image/id.txt" ] || die "run setup first"
@@ -129,6 +129,18 @@ rebuild() {
   { echo "method: $method"; echo "image: $image"; date --utc '+started: %F %T UTC'
     grep -m1 'model name' /proc/cpuinfo; grep -m1 '^flags' /proc/cpuinfo; } > "$dir/used/run.txt"
 
+  # Optional settings, for publishers who name their files differently or used no calibration file.
+  input="${INPUT_FILE:-$NAME-bf16.gguf}"
+  mounts=(--volume "$WORK/inputs:$MODEL_DIR:ro")
+  if [ -n "${NO_IMATRIX:-}" ]; then
+    imatrix=()
+  elif [ -n "${IMATRIX_PATH:-}" ]; then   # the exact path recorded in the published file, even a relative one
+    imatrix=(--imatrix "$IMATRIX_PATH")
+    mounts+=(--volume "$WORK/inputs/$IMATRIX_FILE:/work/$IMATRIX_PATH:ro" --workdir /work)
+  else
+    imatrix=(--imatrix "$MODEL_DIR/$NAME-imatrix.gguf")
+  fi
+
   for q in $QUANTS; do
     file="$NAME-$q.gguf"; log="$dir/$q-rebuild.log"; code=0; args=()
     if [ "$method" = recipe ]; then
@@ -140,9 +152,9 @@ rebuild() {
     # No network. The container sees the inputs, but never the published files.
     "${LOW[@]}" "${PODMAN[@]}" run --rm --pull=never --network=none --read-only --cap-drop=all \
       --security-opt=no-new-privileges --tmpfs /tmp \
-      --volume "$WORK/inputs:$MODEL_DIR:ro" --volume "$dir:/out" "$image" \
-      /src/build/bin/llama-quantize --imatrix "$MODEL_DIR/$NAME-imatrix.gguf" "${args[@]}" \
-      "$MODEL_DIR/$NAME-bf16.gguf" "/out/$file" "$q" > "$log" 2>&1 || code=$?
+      "${mounts[@]}" --volume "$dir:/out" "$image" \
+      /src/build/bin/llama-quantize "${imatrix[@]}" "${args[@]}" \
+      "$MODEL_DIR/$input" "/out/$file" "$q" > "$log" 2>&1 || code=$?
     if [ "$code" -ne 0 ] || [ ! -s "$dir/$file" ]; then
       [ ! -e "$dir/$file" ] || mv "$dir/$file" "$dir/$file.failed"
       echo "$run $q: REBUILD FAILED (exit $code), see $log"; worst=2; continue
