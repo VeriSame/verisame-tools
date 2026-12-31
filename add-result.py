@@ -4,13 +4,15 @@
   python3 add-result.py MODEL RUN              for example: bartowski-nemotron-bolt-e4b run1
   python3 add-result.py MODEL RUN --mismatch   also accept a file that is not a whole-file match
 
-MODEL is a settings file in models/, without ".conf". RUN is the run name you gave verify-gguf.sh.
+MODEL is a settings file in models/, without ".conf". RUN is the run name you gave verify-gguf.sh
+or verify-convert.sh.
 Nothing goes live until you type "publish" after looking at the preview.
 The note add-a-result.md explains each step.
 """
 import argparse
 import datetime
 import getpass
+import hashlib
 import json
 import os
 import pathlib
@@ -34,9 +36,11 @@ def die(message):
 
 
 def settings(path):
-    """Read a models/*.conf file the same way verify-gguf.sh does: as shell settings."""
+    """Read a models/*.conf file the same way the verify scripts do: as shell settings."""
     names = "WORK_NAME REPO REVISION NAME QUANTS MODEL_DIR LLAMA_TAG LLAMA_COMMIT SHA256SUMS RECIPE_PATH " \
-            "TARGET_SHA256 ORIG_REPO DISCLOSED NOT_DISCLOSED NO_IMATRIX IMATRIX_PATH QUANT_SOURCE_TAG".split()
+            "TARGET_SHA256 ORIG_REPO DISCLOSED NOT_DISCLOSED NO_IMATRIX IMATRIX_PATH QUANT_SOURCE_TAG " \
+            "METHOD SOURCE_REPO SOURCE_REVISION CONVERTER_REPO CONVERTER_COMMIT CONVERTER ORIGINAL_TEXT ABOUT " \
+            "NOT_SHOWN LICENCES".split()
     script = 'set -e; . "$1"; shift; for n in "$@"; do printf "%s\\0" "${!n:-}"; done'
     done = subprocess.run(["bash", "-c", script, "_", str(path), *names], capture_output=True, text=True)
     if done.returncode:
@@ -74,6 +78,55 @@ def read_compare(path):
     after = text.split("\nmetadata ", 1)[1]
     facts["other"] = re.findall(r"^  DIFFERS  (.+)$", after, re.M)
     return facts
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_files(jobs):
+    """Both files must still be the ones that were compared. A changed label can keep the same size."""
+    for published, rebuilt, _, f in jobs:
+        for path, (digest, _) in ((published, f["published"]), (rebuilt, f["rebuilt"])):
+            if not path.is_file() or file_sha256(path) != digest:
+                die(f"{path} is missing or has changed since the comparison")
+
+
+def read_attempts(work, quant):
+    """Describe every conversion run of this file, also failed and interrupted ones, oldest first."""
+    found = []
+    for run_dir in work.iterdir():
+        if not run_dir.is_dir() or run_dir.name in ("packed", "inputs", "source", "published", "image"):
+            continue
+        record, status = run_dir / "used/run.txt", run_dir / "used/status.txt"
+        text = record.read_text() if record.is_file() else ""
+        state = status.read_text().strip() if status.is_file() else "unfinished"
+        reason = re.search(r"^reason: (.+)$", text, re.M)
+        packages = run_dir / "used/image-build/environment.txt"
+        versions = re.findall(r"^(Python \S+|(?:gguf|numpy|onnx)==\S+)$",
+                              packages.read_text() if packages.is_file() else "", re.M)
+        report, details = run_dir / f"{quant}-compare.txt", []
+        if not state.startswith("finished"):
+            result = "Stopped before it finished, no verdict"
+        elif report.is_file():
+            facts = read_compare(report)
+            result = {"matched": "Whole file matched", "tensors": "Tensors match, whole file differs",
+                      "different": "Different"}[facts["result"]]
+            details = re.findall(r"^  (?:DIFFERS  |(?=\.\.\. and ))(.+)$", report.read_text(), re.M)
+            result += f"; {facts['tensors'][0]} of {facts['tensors'][1]} tensors identical"
+        elif (run_dir / f"{quant}-compare-error.txt").is_file():
+            result = "The comparison failed, no verdict"
+        else:
+            result = "The conversion failed, no verdict"
+        order = (record if record.is_file() else run_dir).stat().st_mtime_ns
+        found.append((order, {"run": run_dir.name, "versions": ", ".join(versions) or "not recorded",
+                                         "reason": reason.group(1) if reason else "not recorded",
+                                         "result": result, "details": details}))
+    return [attempt for _, attempt in sorted(found, key=lambda item: item[0])]
 
 
 def day(moment, short=True):
@@ -116,7 +169,8 @@ def clean(data, source):
 def find_recordings(run, hashes, extra):
     """Find the asciinema recordings of this run in logs/: they show its name and a published file's hash."""
     found = {}
-    for path in [*sorted((PROJECT / "logs").glob("*.cast")), *extra]:
+    extra = [path.resolve() for path in extra]   # shown first, in the order given
+    for path in [*extra, *(p for p in sorted((PROJECT / "logs").glob("*.cast")) if p not in extra)]:
         try:
             data = path.read_bytes()
             events = [json.loads(line) for line in data.splitlines()[1:] if line.strip()]
@@ -138,11 +192,15 @@ def find_recordings(run, hashes, extra):
     return found
 
 
-def collect_evidence(run_dir):
+def collect_evidence(run_dir, only_known=False):
     """Read the run's logs and scripts, without model files, and take out local paths. Logs may hold raw bytes."""
     files = {}
+    known = re.compile(r"used/.+|[^/]+-(rebuild\.log|compare\.txt|compare-error\.txt|tamper-test\.txt)")
     for source in sorted(run_dir.rglob("*")):
         if source.is_dir() or ".gguf" in source.name:
+            continue
+        # A failed converter can leave anything behind, so take only the files verify-convert.sh writes.
+        if only_known and not known.fullmatch(source.relative_to(run_dir).as_posix()):
             continue
         if source.stat().st_size > 5_000_000:
             die(f"{source} is too large to publish as evidence; move it out of the run folder first")
@@ -150,12 +208,13 @@ def collect_evidence(run_dir):
     return files
 
 
-def write_page(folder, conf, run_dir, moment, entries, facts, method, model_id, evidence, casts):
+def write_page(folder, conf, run_dir, moment, entries, facts, method, model_id, evidence, casts, attempts):
     """Write the result page and copy its evidence, without model files or local paths."""
-    for name, data in evidence.items():
-        target = folder / "runs" / run_dir.name / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+    for run, files in evidence.items():
+        for name, data in files.items():
+            target = folder / "runs" / run / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
     for name, data in casts.items():
         (folder / "recordings").mkdir(parents=True, exist_ok=True)
         (folder / "recordings" / name).write_bytes(data)
@@ -174,13 +233,17 @@ def write_page(folder, conf, run_dir, moment, entries, facts, method, model_id, 
                      f"| {words[f['result']]} |" for e, f in zip(entries, facts))
     hashes = "\n".join(f"{f['published'][0]}  published {e['type']}\n{f['rebuilt'][0]}  rebuilt {e['type']}"
                        for e, f in zip(entries, facts))
-    inputs = "\n".join(line for line in conf["SHA256SUMS"].splitlines() if "  inputs/" in line)
+    inputs = "\n".join(line for line in conf["SHA256SUMS"].splitlines() if "  published/" not in line)
     others = [f"- **{e['type']}:** {item}" for e, f in zip(entries, facts) for item in f["other"]]
     differences = "\n## Differences outside the tensors\n\n" + "\n".join(others) + "\n" if others else ""
     review = "\n**Awaiting review.** This result is not a whole-file match, and no outside reviewer has confirmed it " \
              "yet.\n" if any(f["result"] != "matched" for f in facts) else ""
     watch = "\n## Watch it run\n\nTerminal recordings, with long pauses shortened to 2 seconds.\n\n" + "\n\n".join(
         f"[Recording: {name[:-5]}](recordings/{name})" for name in casts) + "\n" if casts else ""
+    if method == "convert":
+        page.write_text(convert_page(conf, run_dir, moment, model, e0, model_id, folder, attempts,
+                                     rows, hashes, inputs, differences, review, watch))
+        return
     how = {"recipe": "with the compression type of each tensor set one by one",
            "plain": "with llama.cpp's standard settings"}[method]
     label = "Not disclosed" if conf["NOT_DISCLOSED"] else "Not disclosed, read from the file itself"
@@ -240,6 +303,80 @@ To repeat it, download the same revision and run `verify-gguf.sh setup {model_id
 The scripts are licensed under the [Apache License 2.0](LICENSE.txt). This text and the results are licensed under
 [Creative Commons Attribution 4.0 (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). © {moment.year} Daniel Andrei R. Garcia.
 """)
+
+
+def convert_page(conf, run_dir, moment, model, entry, model_id, folder, attempts,
+                 rows, hashes, inputs, differences, review, watch):
+    """The result page for a file rebuilt with a conversion script (verify-convert.sh)."""
+    listed = []
+    for a in attempts:
+        listed.append(f"- **`{a['run']}`:** {a['result']}. Versions: {a['versions']}. Reason: {a['reason']}.")
+        listed += [f"  - Differs: {item}" for item in a["details"]]
+    tried = "\n".join(listed)
+    source = f"https://huggingface.co/{conf['SOURCE_REPO']}/tree/{conf['SOURCE_REVISION']}"
+    script = f"https://github.com/{conf['CONVERTER_REPO']}/blob/{conf['CONVERTER_COMMIT']}/{conf['CONVERTER']}"
+    means = "These inputs, with the package versions I chose, can produce the published file. That does not prove " \
+            "that the publisher made it this way.\n" if entry["result"] == "matched" else ""
+    return f"""# {model}: rebuilt from its published inputs
+
+By Daniel Andrei R. Garcia, working with AI coding agents.\\
+Rebuilt: {day(moment, False)}.
+{review}
+{conf['ABOUT']}
+
+## Result
+
+I ran the conversion script from {conf['CONVERTER_REPO']} on the inputs named in the published file, and compared the new file with
+the published one.
+
+| File | Tensors identical | Metadata identical | Result |
+| --- | --- | --- | --- |
+{rows}
+
+{means}{differences}
+**Traced to the original model:** {entry['original_text']}.
+{watch}
+## What the rebuild used
+
+| | |
+| --- | --- |
+| Published file | [{conf['REPO']}](https://huggingface.co/{conf['REPO']}), revision `{conf['REVISION']}` |
+| Rebuilt from | [{conf['SOURCE_REPO']}]({source}), revision `{conf['SOURCE_REVISION']}` |
+| Rebuilt with | [`{conf['CONVERTER']}`]({script}) in {conf['CONVERTER_REPO']}, commit `{conf['CONVERTER_COMMIT']}` |
+| Disclosed by the publisher | {entry['disclosed']} |
+| Not disclosed | {entry['not_disclosed']} |
+
+```text
+{hashes}
+
+{inputs}
+```
+
+## Every attempt
+
+{tried}
+
+## What this does not show
+
+- That the model is safe.
+{conf['NOT_SHOWN']}
+- Who made the published file.
+- That the same result would happen on another type of processor.
+
+## Evidence
+
+[`runs/`](https://github.com/VeriSame/verisame.github.io/tree/main/{folder.relative_to(folder.parents[1])}/runs) holds every attempt: its logs, its comparison if it got that far and, in `used/`, the exact script, checker,
+settings and build details. Model files are not included. Local folder paths were replaced with `<project>`.
+
+To repeat it, run `verify-convert.sh setup {model_id}`, then `verify-convert.sh rebuild {model_id} NEW_NAME`.
+
+## Licences
+
+{conf['LICENCES']}
+
+VeriSame's scripts are licensed under the [Apache License 2.0](LICENSE.txt). This text and the results are licensed under
+[Creative Commons Attribution 4.0 (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). © {moment.year} Daniel Andrei R. Garcia.
+"""
 
 
 def append(path, entry):
@@ -324,7 +461,25 @@ def main():
 
     print("== 1/4 Check the run")
     used = (run_dir / "used/run.txt").read_text()
-    method = re.search(r"^method: (recipe|plain)$", used, re.M).group(1)
+    method = re.search(r"^method: (recipe|plain|convert)$", used, re.M)
+    if not method:
+        die(f"{run_dir / 'used/run.txt'} does not say which method was used")
+    method = method.group(1)
+    if (method == "convert") != (conf["METHOD"] == "convert"):
+        die(f"{conf_path.name} and the run disagree about the method")
+    if method == "convert":
+        # The page must describe what this run used, not what the settings file says today.
+        snapshot = run_dir / "used" / conf_path.name
+        if not snapshot.is_file():
+            die(f"the run did not save its settings: {snapshot}")
+        then = settings(snapshot)
+        moved = [n for n in "WORK_NAME REPO REVISION NAME QUANTS SHA256SUMS SOURCE_REPO SOURCE_REVISION CONVERTER_REPO "
+                 "CONVERTER_COMMIT CONVERTER".split() if then[n] != conf[n]]
+        if moved:
+            die(f"{conf_path.name} has changed since this run ({', '.join(moved)}); rebuild under a new name first")
+        status = run_dir / "used/status.txt"
+        if not status.is_file() or not re.fullmatch(r"finished, exit code [013]\s*", status.read_text()):
+            die(f"{a.run} did not finish with a verdict")
     started = re.search(r"^started: (\S+ \S+) UTC$", used, re.M).group(1)
     moment = datetime.datetime.fromisoformat(started + "+00:00").astimezone()
     sums = dict(reversed(line.split(None, 1)) for line in conf["SHA256SUMS"].splitlines())
@@ -332,6 +487,8 @@ def main():
     publisher = conf["REPO"].split("/")[0]
     listed = yaml.safe_load((site / "_data/files.yml").read_text()) or []
     trace = original({h for path, h in sums.items() if path.startswith("inputs/")})
+    if conf["ORIGINAL_TEXT"] and trace["original"] == "unchecked":
+        trace["original_text"] = conf["ORIGINAL_TEXT"]
     page = f"results/{moment:%Y-%m-%d}-{slug(model)}/"
     entries, facts, jobs = [], [], []
     for quant in conf["QUANTS"].split():
@@ -340,9 +497,6 @@ def main():
         published, rebuilt = work / "published" / file, run_dir / file
         if f["published"][0] != sums.get(f"published/{file}"):
             die(f"{quant}: the compared file is not the one named in {conf_path.name}")
-        for path, size in ((published, f["published"][1]), (rebuilt, f["rebuilt"][1])):
-            if not path.is_file() or path.stat().st_size != int(size):
-                die(f"{path} is missing or has changed since the comparison")
         if f["result"] != "matched" and not a.mismatch:
             hint = " It was made without the recipe: was it only a test that had to fail?" if method == "plain" else ""
             die(f"{quant} is not a whole-file match ({f['tensors'][0]}/{f['tensors'][1]} tensors).{hint}\n"
@@ -382,7 +536,11 @@ def main():
         entries.append(entry)
         facts.append(f)
 
-    evidence = collect_evidence(run_dir)
+    check_files(jobs)
+
+    attempts = read_attempts(work, conf["QUANTS"]) if method == "convert" else []
+    # A conversion result shows every attempt, so its evidence holds them all.
+    evidence = {name: collect_evidence(work / name, method == "convert") for name in [a["run"] for a in attempts] or [run_dir.name]}
     casts = find_recordings(a.run, [f["published"][0] for f in facts], a.cast)
     print("Recordings: " + (", ".join(casts) or "none found in logs/; add one with --cast FILE"))
 
@@ -406,7 +564,7 @@ def main():
 
     print("== 3/4 Write the page entry and the result page")
     if entries:
-        write_page(site / page, conf, run_dir, moment, entries, facts, method, a.model, evidence, casts)
+        write_page(site / page, conf, run_dir, moment, entries, facts, method, a.model, evidence, casts, attempts)
         for entry in entries:
             append(site / "_data/files.yml", entry)
         writeups = site / "_data/writeups.yml"
@@ -444,6 +602,7 @@ def main():
     if answer != "publish":
         print("\nNot published. The changes are still in publish/site, only on this computer.")
         return
+    check_files(jobs)   # again, because the preview can stay open for a long time
     files = changed(site)
     # Allowed: what this command writes. Anything else was changed by hand and needs its own look.
     allowed = re.compile(r"(_data/(files|writeups)\.yml|_data/tensors/|_includes/charts/|results/)")

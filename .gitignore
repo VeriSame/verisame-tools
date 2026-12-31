@@ -5,10 +5,12 @@
 !/LICENSE
 !/verify-gguf.sh
 !/verify-lineage.sh
+!/verify-convert.sh
 !/add-result.py
 !/Containerfile
 !/Containerfile.convert
 !/Containerfile.nemotron
+!/Containerfile.tinyasr
 !/tools/
 /tools/*
 !/tools/ggufcheck.py
@@ -25,3 +27,4 @@
 /verification-targets/*
 !/verification-targets/lesson-07-comparison-tests.py
 !/verification-targets/lesson-07-workflow-tests.py
+!/verification-targets/convert-tests.py
