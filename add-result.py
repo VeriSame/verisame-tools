@@ -40,7 +40,8 @@ def settings(path):
     names = "WORK_NAME REPO REVISION NAME QUANTS MODEL_DIR LLAMA_TAG LLAMA_COMMIT SHA256SUMS RECIPE_PATH " \
             "TARGET_SHA256 ORIG_REPO DISCLOSED NOT_DISCLOSED NO_IMATRIX IMATRIX_PATH QUANT_SOURCE_TAG " \
             "METHOD SOURCE_REPO SOURCE_REVISION CONVERTER_REPO CONVERTER_COMMIT CONVERTER ORIGINAL_TEXT ABOUT " \
-            "NOT_SHOWN LICENCES".split()
+            "NOT_SHOWN LICENCES FAMILY FAMILY_TITLE FAMILY_MAKER FAMILY_ABOUT FAMILY_MORE MODEL_TITLE MODEL_ABOUT " \
+            "CONVERSIONS THREADS TARGET_REPO TARGET_REVISION ORIG_REVISION".split()
     script = 'set -e; . "$1"; shift; for n in "$@"; do printf "%s\\0" "${!n:-}"; done'
     done = subprocess.run(["bash", "-c", script, "_", str(path), *names], capture_output=True, text=True)
     if done.returncode:
@@ -153,9 +154,64 @@ def original(inputs):
                      "tensors": "Tensors match, but the whole file does not",
                      "different": f"Not a full match: {same} of {total} tensors identical"}
             moment = datetime.datetime.fromtimestamp(reports[-1].stat().st_mtime)
-            return {"original": "matched" if facts["result"] == "matched" else "rounding",
-                    "original_text": texts[facts["result"]], "original_date": day(moment)}
-    return {"original": "unchecked", "original_text": "Not checked"}
+            # "rounding" is for a difference whose cause is known. Only a person can write that, in _data/files.yml.
+            return {"original": "matched" if facts["result"] == "matched" else "different",
+                    "original_text": texts[facts["result"]], "original_date": day(moment)}, (conf, s, reports[-1].parent)
+    return {"original": "unchecked", "original_text": "Not checked"}, None
+
+
+def straight_from_original(found, main):
+    """The files that a verify-lineage.sh run made straight from the original model, as (type, file, paths, facts)."""
+    if not found or not found[1]["CONVERSIONS"]:
+        return []
+    conf_path, conf, run_dir = found
+    snapshot = run_dir / "used" / conf_path.name
+    if not snapshot.is_file():
+        die(f"the run did not save its settings: {snapshot}")
+    then = settings(snapshot)
+    moved = [n for n in ("CONVERSIONS", "THREADS", "ORIG_REPO", "ORIG_REVISION", "LLAMA_COMMIT") if then[n] != conf[n]]
+    if moved:
+        die(f"{conf_path.name} has changed since {run_dir.name} ({', '.join(moved)}); run verify-lineage.sh again first")
+    if (conf["TARGET_REPO"], conf["TARGET_REVISION"]) != (main["REPO"], main["REVISION"]):
+        die(f"{conf_path.name} names another published repository or revision than the compressed file's settings")
+    files = []
+    for i, line in enumerate(filter(str.strip, conf["CONVERSIONS"].splitlines())):
+        name, target, sha = line.split()[:3]
+        facts = read_compare(run_dir / ("compare.txt" if i == 0 else f"compare-{name.removesuffix('.gguf')}.txt"))
+        if facts["published"][0] != sha:
+            die(f"{name}: the compared file is not the one named in {conf_path.name}")
+        kind = " ".join(part for part in name.removesuffix(".gguf").replace(main["NAME"], "").split("-") if part)
+        files.append((kind, name, PROJECT / "runs" / conf["WORK_NAME"] / target, run_dir / name, facts))
+    return files
+
+
+def check_family(site, conf, model):
+    """Return the model's family, and what must still be written for a new family or a new model."""
+    if not (site / "_families").is_dir():
+        die("this website copy has no family pages yet")
+    family, new = conf["FAMILY"], {}
+    known = ", ".join(sorted(p.stem for p in (site / "_families").glob("*.md")))
+    if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", family):
+        die(f"add FAMILY to the settings file, in small letters. Families on the site: {known}")
+    page = site / "_families" / f"{family}.md"
+    if not page.exists():
+        missing = [n for n in ("FAMILY_TITLE", "FAMILY_MAKER", "FAMILY_ABOUT") if not conf[n]]
+        if missing:
+            die(f"{family} is a new family, so the settings file also needs {', '.join(missing)}. "
+                f"If that is a typing mistake, the families on the site are: {known}")
+        lines = {"title": conf["FAMILY_TITLE"], "maker": conf["FAMILY_MAKER"], "about": conf["FAMILY_ABOUT"]}
+        if conf["FAMILY_MORE"]:
+            lines["more"] = conf["FAMILY_MORE"]
+        new[page] = "---\n" + "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in lines.items()) + "---\n"
+    models = site / "_data/models.yml"
+    if model not in (yaml.safe_load(models.read_text()) or {}):
+        missing = [n for n in ("MODEL_TITLE", "MODEL_ABOUT") if not conf[n]]
+        if missing:
+            die(f"{model} is new on the site, so the settings file also needs {' and '.join(missing)}")
+        q = lambda text: json.dumps(text, ensure_ascii=False)
+        new[models] = models.read_text().rstrip("\n") + \
+            f"\n{q(model)}: {{title: {q(conf['MODEL_TITLE'])}, about: {q(conf['MODEL_ABOUT'])}}}\n"
+    return family, new
 
 
 def clean(data, source):
@@ -208,7 +264,7 @@ def collect_evidence(run_dir, only_known=False):
     return files
 
 
-def write_page(folder, conf, run_dir, moment, entries, facts, method, model_id, evidence, casts, attempts):
+def write_page(folder, conf, run_dir, moment, entries, facts, method, model_id, evidence, casts, attempts, straight, found):
     """Write the result page and copy its evidence, without model files or local paths."""
     for run, files in evidence.items():
         for name, data in files.items():
@@ -244,6 +300,13 @@ def write_page(folder, conf, run_dir, moment, entries, facts, method, model_id, 
         page.write_text(convert_page(conf, run_dir, moment, model, e0, model_id, folder, attempts,
                                      rows, hashes, inputs, differences, review, watch))
         return
+    direct = ""
+    if straight:
+        names = [f"`{name}`" for _, name, *_ in straight]
+        direct = f"\nI made {', '.join(names)} straight from the original model, " \
+                 f"[{found[1]['ORIG_REPO']}](https://huggingface.co/{found[1]['ORIG_REPO']}/tree/{found[1]['ORIG_REVISION']}), " \
+                 f"with `verify-lineage.sh` and llama.cpp commit `{found[1]['LLAMA_COMMIT']}`. The evidence is in " \
+                 f"`runs/original-{found[2].name}/`.\n"
     how = {"recipe": "with the compression type of each tensor set one by one",
            "plain": "with llama.cpp's standard settings"}[method]
     label = "Not disclosed" if conf["NOT_DISCLOSED"] else "Not disclosed, read from the file itself"
@@ -265,7 +328,7 @@ I rebuilt {e0['publisher']}'s compressed files {how}, and compared them with the
 | File | Tensors identical | Metadata identical | Result |
 | --- | --- | --- | --- |
 {rows}
-{differences}
+{direct}{differences}
 **Traced to the original model:** {e0['original_text']}.
 {watch}
 ## What the rebuild used
@@ -427,6 +490,12 @@ def preview(site, port):
     die(f"the preview did not start in time; see {log.name}")
 
 
+def family_pages(address, families, end=""):
+    """The text of these family pages, joined. Every checked file's hash is on its family page."""
+    return "".join(urllib.request.urlopen(f"{address}models/{name}/{end}", timeout=20).read().decode()
+                   for name in sorted(families))
+
+
 def main():
     sys.stdout.reconfigure(line_buffering=True)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -486,10 +555,14 @@ def main():
     model = conf["NAME"].split("_", 1)[-1]
     publisher = conf["REPO"].split("/")[0]
     listed = yaml.safe_load((site / "_data/files.yml").read_text()) or []
-    trace = original({h for path, h in sums.items() if path.startswith("inputs/")})
+    trace, found = original({h for path, h in sums.items() if path.startswith("inputs/")})
     if conf["ORIGINAL_TEXT"] and trace["original"] == "unchecked":
         trace["original_text"] = conf["ORIGINAL_TEXT"]
     page = f"results/{moment:%Y-%m-%d}-{slug(model)}/"
+    straight = straight_from_original(found, conf) if method != "convert" else []
+    if straight:
+        trace["original_details"] = page
+    family, new_files, families = None, {}, set()
     entries, facts, jobs = [], [], []
     for quant in conf["QUANTS"].split():
         file = f"{conf['NAME']}-{quant}.gguf"
@@ -511,11 +584,15 @@ def main():
             if old.get("result") != f["result"]:
                 die(f"{model} {quant} is already on the page with another result; edit _data/files.yml yourself")
             print(f"{model} {quant}: already on the page; its entry stays as it is")
+            families.add(old["family"])
             continue
+        if not family:
+            family, new_files = check_family(site, conf, model)
+            families.add(family)
         if any(e["chart"] == chart for e in listed):
             die(f"another file already uses the chart name {chart}")
         disclosed = ["llama.cpp version", "full-precision file", "calibration file"]
-        entry = {"model": model, "type": quant, "publisher": publisher,
+        entry = {"model": model, "family": family, "type": quant, "publisher": publisher,
                  "size": f"{int(f['published'][1]) / 1e9:.2f} GB", "tensors": int(f["tensors"][1]),
                  "tensors_same": int(f["tensors"][0]), "chart": chart, "result": f["result"],
                  "url": f"https://huggingface.co/{conf['REPO']}/blob/{conf['REVISION']}/{file}",
@@ -535,12 +612,54 @@ def main():
             entry["not_needed"] = "per-tensor types"
         entries.append(entry)
         facts.append(f)
+    for kind, name, published, rebuilt, f in straight:
+        old = next((e for e in listed if e["sha256"] == f["published"][0]), None)
+        chart = old["chart"] if old else f"{slug(model)}-{slug(kind)}"
+        if old:
+            if old.get("result") != f["result"]:
+                die(f"{name} is already on the page with another result; edit _data/files.yml yourself")
+            print(f"{name}: already on the page; its entry stays as it is")
+            families.add(old["family"])
+            jobs.append((published, rebuilt, chart, f))
+            continue
+        if f["result"] != "matched" and not a.mismatch:
+            die(f"{name} is not a whole-file match ({f['tensors'][0]}/{f['tensors'][1]} tensors).\n"
+                "       Look into it first. To show it anyway, marked as awaiting review, add --mismatch")
+        if any(e["chart"] == chart for e in [*listed, *entries]):
+            chart = f"{slug(publisher)}-{chart}"
+            if any(e["chart"] == chart for e in [*listed, *entries]):
+                die(f"another file already uses the chart name {chart}")
+        if not family:
+            family, new_files = check_family(site, conf, model)
+            families.add(family)
+        jobs.append((published, rebuilt, chart, f))
+        matched = f["result"] == "matched"
+        when = datetime.datetime.fromtimestamp((found[2] / "compare.txt").stat().st_mtime)
+        entry = {"model": model, "family": family, "type": kind, "publisher": publisher,
+                 "size": f"{int(f['published'][1]) / 1e9:.2f} GB", "tensors": int(f["tensors"][1]),
+                 "tensors_same": int(f["tensors"][0]), "chart": chart, "result": f["result"],
+                 "url": f"https://huggingface.co/{conf['REPO']}/blob/{conf['REVISION']}/{name}",
+                 "sha256": f["published"][0], "rebuilt": day(when), "rebuilt_details": page,
+                 "original": "matched" if matched else "different",
+                 "original_text": "We made this file straight from the original model" +
+                                  ("" if matched else ", and it came out different"),
+                 "original_details": page}
+        if not matched:
+            entry.update(rebuilt_sha256=f["rebuilt"][0], review="awaiting")
+            if f["other"]:
+                entry["other_differences"] = "; ".join(f["other"])
+        entry["disclosed"] = found[1]["DISCLOSED"] or conf["DISCLOSED"] or die(f"add DISCLOSED to {conf_path.name}")
+        entry["not_disclosed"] = found[1]["NOT_DISCLOSED"] or conf["NOT_DISCLOSED"] or die(f"add NOT_DISCLOSED to {conf_path.name}")
+        entries.append(entry)
+        facts.append(f)
 
     check_files(jobs)
 
     attempts = read_attempts(work, conf["QUANTS"]) if method == "convert" else []
     # A conversion result shows every attempt, so its evidence holds them all.
     evidence = {name: collect_evidence(work / name, method == "convert") for name in [a["run"] for a in attempts] or [run_dir.name]}
+    if straight:
+        evidence[f"original-{found[2].name}"] = collect_evidence(found[2])
     casts = find_recordings(a.run, [f["published"][0] for f in facts], a.cast)
     print("Recordings: " + (", ".join(casts) or "none found in logs/; add one with --cast FILE"))
 
@@ -563,8 +682,11 @@ def main():
         die("the charts could not be drawn")
 
     print("== 3/4 Write the page entry and the result page")
+    for path, text in new_files.items():
+        path.write_text(text)
     if entries:
-        write_page(site / page, conf, run_dir, moment, entries, facts, method, a.model, evidence, casts, attempts)
+        write_page(site / page, conf, run_dir, moment, entries, facts, method, a.model, evidence, casts, attempts,
+                   straight, found)
         for entry in entries:
             append(site / "_data/files.yml", entry)
         writeups = site / "_data/writeups.yml"
@@ -578,16 +700,21 @@ def main():
     print("== 4/4 Preview")
     server, address, html = preview(site, a.port)
     try:
-        for _, _, _, f in jobs:
-            if f["published"][0] not in html:
-                die("the preview does not show the new file")
+        shown = family_pages(address, families)
+        if not all(f["published"][0] in shown for _, _, _, f in jobs):
+            die("the preview does not show the new file on its family page")
+        if not all(f'href="/models/{name}/"' in html for name in families):
+            die("the preview's home page does not show the family")
         if entries:
             urllib.request.urlopen(address + page, timeout=20).close()
             e = entries[0]
             print(f"\nCheck these claims about {publisher}; the command filled them in, it did not verify them:")
             print(f"  discloses:         {e['disclosed']}\n  does not disclose: {e['not_disclosed']}")
             print("  To correct them, edit _data/files.yml and the result page in publish/site, then run this again.")
-        print(f"\nPreview: {address}\nResult page: {address}{page if entries else ''}")
+        print(f"\nPreview: {address}")
+        for name in sorted(families):
+            print(f"Family page: {address}models/{name}/")
+        print(f"Result page: {address}{page if entries else ''}")
         if not ours:
             print("Nothing new to publish from this run." + (" The site folder has older unpublished changes." if before else ""))
         if sys.stdin.isatty() and sys.stdout.isatty():
@@ -605,7 +732,7 @@ def main():
     check_files(jobs)   # again, because the preview can stay open for a long time
     files = changed(site)
     # Allowed: what this command writes. Anything else was changed by hand and needs its own look.
-    allowed = re.compile(r"(_data/(files|writeups)\.yml|_data/tensors/|_includes/charts/|results/)")
+    allowed = re.compile(r"(_data/(files|models|writeups)\.yml|_families/[a-z0-9-]+\.md|_data/tensors/|_includes/charts/|results/)")
     strange = [f for f in files if not allowed.match(f)]
     if strange:
         die("not published: these other changes are waiting in publish/site:\n  " + "\n  ".join(strange))
@@ -622,7 +749,7 @@ def main():
     print("Pushed. Waiting for GitHub to build the site...")
     for _ in range(36):
         try:
-            live = urllib.request.urlopen(f"https://verisame.com/?t={int(time.time())}", timeout=20).read().decode()
+            live = family_pages("https://verisame.com/", families, f"?t={int(time.time())}")
             if all(f["published"][0] in live for _, _, _, f in jobs):
                 print("Live: https://verisame.com/")
                 return
