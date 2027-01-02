@@ -13,6 +13,10 @@
 # Exit codes of "rebuild" (the worst result of all its files):
 #   0 whole file matches   3 only tensors match   1 a tensor differs   2 error, no verdict
 set -euo pipefail
+# Only a finished comparison may exit with 1 or 3. Any other failure, also a missing setting, is an error (2).
+VERDICT=""
+trap 'code=$?; [ -n "$VERDICT" ] || [ "$code" -eq 0 ] || [ "$code" -eq 2 ] \
+  || { echo "ERROR: unexpected failure (exit $code), no verdict" >&2; exit 2; }' EXIT
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECKER="$PROJECT/tools/ggufcheck.py"
@@ -114,15 +118,21 @@ setup() {
 }
 
 rebuild() {
-  local run="$1" method="$2" dir="$WORK/$1" worst=0 image q file log code args line input imatrix mounts
+  local run="$1" method="$2" dir="$WORK/$1" worst=0 image built q file log code args line input imatrix mounts
   [[ "$run" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "RUN may only have small letters, numbers and dashes"
   [[ "$method" == recipe || "$method" == plain ]] || die "METHOD must be recipe or plain"
   [ -s "$WORK/image/id.txt" ] || die "run setup first"
   check_hashes || die "a downloaded file has changed"
+  # Ask the container itself which llama.cpp it holds. The settings file may have changed since setup.
+  image="$(cat "$WORK/image/id.txt")"
+  built="$("${PODMAN[@]}" run --rm --pull=never --network=none --read-only --cap-drop=all \
+    --security-opt=no-new-privileges "$image" cat /build-evidence/environment.txt)" \
+    || die "could not read the container's build details; run setup again"
+  grep -qxF "llama.cpp commit: $LLAMA_COMMIT" <<< "$built" \
+    || die "the container was not built with llama.cpp commit $LLAMA_COMMIT, which $CONF names; run setup again"
   mkdir "$dir" 2>/dev/null || die "$run already exists. Old results are never overwritten: choose a new name"
 
   # Keep exactly what was used, so that this run can be repeated later.
-  image="$(cat "$WORK/image/id.txt")"
   mkdir "$dir/used"
   cp "${BASH_SOURCE[0]}" "$CHECKER" "$CONF" "$dir/used/"
   save_build_evidence "$image" "$dir/used/image-build"
@@ -165,6 +175,7 @@ rebuild() {
       *2*) worst=2 ;; *1*) worst=1 ;; *3*) worst=3 ;;
     esac
   done
+  VERDICT=1
   return "$worst"
 }
 
@@ -182,12 +193,18 @@ tamper_test() {
 }
 
 same() {
-  local q bad=0
+  local q bad=0 code
   for q in $QUANTS; do
     sha256sum "$WORK/$1/$NAME-$q.gguf" "$WORK/$2/$NAME-$q.gguf" || die "a rebuilt $q file is missing"
-    if cmp --silent "$WORK/$1/$NAME-$q.gguf" "$WORK/$2/$NAME-$q.gguf"; then echo "$q: SAME"
-    else echo "$q: DIFFERENT, our own process is not repeatable yet"; bad=1; fi
+    code=0
+    cmp --silent "$WORK/$1/$NAME-$q.gguf" "$WORK/$2/$NAME-$q.gguf" || code=$?
+    case "$code" in
+      0) echo "$q: SAME" ;;
+      1) echo "$q: DIFFERENT, our own process is not repeatable yet"; bad=1 ;;
+      *) die "the two files could not be compared" ;;
+    esac
   done
+  VERDICT=1
   return "$bad"
 }
 

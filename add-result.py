@@ -462,6 +462,38 @@ def changed(site):
     return [line[3:].strip('"') for line in out.splitlines()]
 
 
+def check_leftovers(site, jobs, model, families, page):
+    """Stop if the site folder holds unpublished changes of another result. They must never go live with this one."""
+    def entries(name, old):
+        return yaml.safe_load(git(site, "show", f"HEAD:_data/{name}.yml") if old else
+                              (site / f"_data/{name}.yml").read_text()) or []
+
+    unsent = git(site, "log", "--format=%h %s", "origin/main..HEAD")
+    if unsent:
+        die("publish/site has commits that are not online yet, and publishing would send them too:\n  "
+            + "\n  ".join(unsent.splitlines()) + "\nLook at them, then run 'git push' in publish/site if they may go live")
+    hashes, charts = {f["published"][0] for *_, f in jobs}, {chart for _, _, chart, _ in jobs}
+    before, now = entries("files", True), entries("files", False)
+    pages = {page} | {e["rebuilt_details"] for e in now if e["sha256"] in hashes and "rebuilt_details" in e}
+    found = [f"_data/files.yml: {e['model']} {e['type']}" for e in [*(e for e in now if e not in before),
+             *(e for e in before if e not in now)] if e["sha256"] not in hashes]
+    before, now = entries("writeups", True), entries("writeups", False)
+    found += [f"_data/writeups.yml: {e['title']}" for e in [*(e for e in now if e not in before),
+              *(e for e in before if e not in now)] if e["url"] not in pages]
+    before, now = dict(entries("models", True)), dict(entries("models", False))
+    found += [f"_data/models.yml: {k}" for k in {**before, **now} if before.get(k) != now.get(k) and k != model]
+    for name in changed(site):
+        path = pathlib.PurePosixPath(name)
+        if (name.startswith("results/") and not name.startswith(tuple(pages))
+                or name.startswith("_families/") and path.stem not in families
+                or name.startswith(("_data/tensors/", "_includes/charts/")) and path.stem not in charts):
+            found.append(name)
+    if found:
+        die("publish/site holds unpublished changes that do not belong to this result:\n  "
+            + "\n  ".join(dict.fromkeys(found)) + "\nPublish that result first, or set it aside with "
+            "'git stash push --include-untracked' in publish/site. See add-a-result.md")
+
+
 def preview(site, port):
     """Build with GitHub's own page builder and serve it on this computer only."""
     if not (GEMS / "jekyll.rb").is_file():
@@ -653,6 +685,7 @@ def main():
         entries.append(entry)
         facts.append(f)
 
+    check_leftovers(site, jobs, model, families, page)
     check_files(jobs)
 
     attempts = read_attempts(work, conf["QUANTS"]) if method == "convert" else []
@@ -730,6 +763,7 @@ def main():
         print("\nNot published. The changes are still in publish/site, only on this computer.")
         return
     check_files(jobs)   # again, because the preview can stay open for a long time
+    check_leftovers(site, jobs, model, families, page)
     files = changed(site)
     # Allowed: what this command writes. Anything else was changed by hand and needs its own look.
     allowed = re.compile(r"(_data/(files|models|writeups)\.yml|_families/[a-z0-9-]+\.md|_data/tensors/|_includes/charts/|results/)")

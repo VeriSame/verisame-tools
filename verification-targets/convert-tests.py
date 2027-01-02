@@ -17,7 +17,9 @@ import tempfile
 import unittest
 
 PROJECT = Path(__file__).resolve().parents[1]
-SITE, GEMS = PROJECT / "publish/site", PROJECT / ".preview-gems"
+# TEST_SITE and TEST_ADD let the same tests check a new website copy and a new add-result.py before they go live.
+SITE, GEMS = PROJECT / os.environ.get("TEST_SITE", "publish/site"), PROJECT / ".preview-gems"
+ADD = PROJECT / os.environ.get("TEST_ADD", "add-result.py")
 FILE = "sample-voice-q4_0.gguf"
 
 
@@ -62,7 +64,7 @@ class Fixture(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         for folder in ("models", "tools", "bin", "logs", "image-records"):
             (self.root / folder).mkdir()
-        for name in ("verify-convert.sh", "add-result.py", "tools/ggufcheck.py"):
+        for name in ("verify-convert.sh", "add-result.py", "tools/ggufcheck.py", "tools/safetensorscheck.py"):
             shutil.copyfile(PROJECT / name, self.root / name)   # the real scripts, unchanged
         self.work = self.root / "runs/fixture"
         self.good = tiny_gguf()
@@ -119,6 +121,50 @@ class ConvertChecks(Fixture):
         used = (self.work / "run1/used/run.txt").read_text()
         for line in ("method: convert", "reason: first try", "image: simulated-image", "--network=none"):
             self.assertIn(line, used)
+
+    def use_safetensors(self, local_hash=None):
+        """Switch the fixture to safetensors files, no packed input, and one script of our own."""
+        header = b'{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}'
+        good = struct.pack("<Q", len(header)) + header + b"data"
+        (self.work / "published/sample-voice-q4_0.safetensors").write_bytes(good)
+        (self.root / "tools/own.py").write_bytes(b"# our script\n")
+        conf = self.root / "models/fixture.conf"
+        text = conf.read_text().replace(f"{sha(self.good)}  published/{FILE}",
+            f"{sha(good)}  published/sample-voice-q4_0.safetensors\n{local_hash or sha(b'# our script' + bytes([10]))}  source/own.py")
+        text = text.replace(f"published/{FILE}  https", "published/sample-voice-q4_0.safetensors  https")
+        text = text.replace('UNPACK="packed/model.tzf.gz  inputs/model.tzf"', 'UNPACK=""')
+        conf.write_text(text + 'EXT=safetensors\nLOCAL_FILES="source/own.py  tools/own.py"\n')
+        return good
+
+    def test_safetensors_match_and_changed_bit(self):
+        good = self.use_safetensors()
+        (self.work / "source/own.py").write_bytes(b"# our script\n")
+        self.converted.write_bytes(good)
+        self.verify(0, "RESULT     MATCH, whole file", "rebuild", "run1")
+        self.verify(0, "TEST PASSED", "test", "run1")
+        self.converted.write_bytes(good[:-1] + b"b")
+        self.verify(1, "DIFFERS  a: sha256", "rebuild", "run2")
+        self.verify(1, "DIFFERENT", "same", "run1", "run2")
+        self.converted.write_bytes(good[:-1])
+        self.verify(2, "no verdict", "rebuild", "run3")
+
+    def test_own_script_is_copied_and_checked(self):
+        self.use_safetensors()
+        self.verify(2, "all 6 hashes OK", "setup")   # it stops later: this fixture has no Containerfile to build
+        self.assertEqual((self.work / "source/own.py").read_bytes(), b"# our script\n")
+        (self.root / "tools/own.py").write_bytes(b"# edited\n")
+        self.verify(2, "wrong hash: tools/own.py", "setup")
+
+    def test_missing_setting_is_an_error_not_a_mismatch(self):
+        conf = self.root / "models/fixture.conf"
+        conf.write_text(conf.read_text().replace("CONVERTER=tools/convert.py\n", ""))
+        self.verify(2, "unexpected failure (exit 1), no verdict", "rebuild", "run1")
+        self.assertEqual((self.work / "run1/used/status.txt").read_text(), "unfinished\n")
+
+    def test_unknown_file_type_is_an_error(self):
+        with open(self.root / "models/fixture.conf", "a") as f:
+            f.write("EXT=zip\n")
+        self.verify(2, "no checker for .zip files", "rebuild", "run1")
 
     def test_changed_model_bit_is_noticed(self):
         changed = bytearray(self.good)
@@ -221,6 +267,16 @@ class ConvertChecks(Fixture):
         self.verify(1, "DIFFERENT", "same", "run1", "run2")
 
 
+FAMILY = """
+FAMILY=sample-family
+FAMILY_TITLE="Sample: family"
+FAMILY_MAKER=Someone
+FAMILY_ABOUT="A made-up family."
+MODEL_TITLE="Sample \"Voice\""
+MODEL_ABOUT="Says things"
+"""
+
+
 @unittest.skipUnless((SITE / ".git").exists() and (GEMS / "jekyll.rb").is_file(), "needs publish/site and .preview-gems")
 class PublishChecks(Fixture):
     def setUp(self):
@@ -234,6 +290,9 @@ class PublishChecks(Fixture):
         (self.work / "try2/out/leftover.bin").write_bytes(b"left by the converter")
         (self.work / "try3").mkdir()   # stopped before it could write its first record
         self.verify(0, "whole file", "rebuild", "run1", "other gguf version")
+        shutil.copyfile(ADD, self.root / "add-result.py")
+        self.conf = self.root / "models/fixture.conf"
+        self.conf.write_text(self.conf.read_text() + FAMILY)
         (self.root / ".preview-gems").symlink_to(GEMS)
         self.origin, self.site = self.root / "origin.git", self.root / "site"
         # A bare copy of the local site. Nothing here can reach GitHub.
@@ -246,7 +305,7 @@ class PublishChecks(Fixture):
     def git(self, *args):
         return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
-    def add(self, before_publish=None):
+    def add(self, before_publish=None, answer="publish"):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -260,7 +319,7 @@ class PublishChecks(Fixture):
             if line.startswith("Result page:"):
                 if before_publish:
                     before_publish()
-                run.stdin.write("publish\n")
+                run.stdin.write(answer + "\n")
                 run.stdin.flush()
         run.stdin.close()
         return run.wait(timeout=60), "".join(shown)
@@ -290,6 +349,81 @@ class PublishChecks(Fixture):
         self.assertIn("| Rebuilt with |", page)
         self.assertNotIn("publisher's conversion script", page)
         self.assertFalse(list(folder.rglob("*.gguf")) + list(folder.rglob("leftover*")))
+
+    @unittest.skipUnless((SITE / "_families").is_dir(), "this website copy has no family pages")
+    def test_new_family_and_model_are_added(self):
+        code, output = self.add()
+        self.assertEqual(code, 0, output)
+        self.assertIn("/models/sample-family/", output)
+        shown = self.git("-C", str(self.origin), "show", "--name-only", "--format=", "main").splitlines()
+        self.assertIn("_families/sample-family.md", shown)
+        self.assertIn("_data/models.yml", shown)
+        self.assertIn('title: "Sample: family"', (self.site / "_families/sample-family.md").read_text())
+
+    @unittest.skipUnless((SITE / "_families").is_dir(), "this website copy has no family pages")
+    def test_missing_family_settings_are_refused_before_any_change(self):
+        text = self.conf.read_text()
+        for line, message in (("FAMILY=sample-family\n", "add FAMILY"), ("FAMILY_MAKER=Someone\n", "FAMILY_MAKER"),
+                              ('MODEL_ABOUT="Says things"\n', "MODEL_ABOUT")):
+            self.conf.write_text(text.replace(line, ""))
+            code, output = self.add()
+            self.assertNotEqual(code, 0, output)
+            self.assertIn(message, output)
+            self.assertEqual(self.git("-C", str(self.site), "status", "--porcelain"), "")
+
+    def test_held_result_is_not_published_with_another(self):
+        code, output = self.add(answer="")   # the first result is stopped at the preview
+        self.assertEqual(code, 0, output)
+        self.assertIn("Not published", output)
+        held, settings = self.git("-C", str(self.site), "status", "--porcelain"), self.conf.read_text()
+        self.assertTrue(held)
+        # A second result: another model, with its own files, settings and run.
+        other = tiny_gguf("another voice")
+        name = FILE.replace("sample-voice", "other-voice")
+        self.conf.write_text(settings.replace("WORK_NAME=fixture", "WORK_NAME=other").replace("NAME=sample-voice", "NAME=other-voice")
+                             .replace(FILE, name).replace(sha(self.good), sha(other)))
+        shutil.copytree(self.work, self.root / "runs/other", ignore=shutil.ignore_patterns("run1", "try*"))
+        (self.root / "runs/other/published" / FILE).unlink()
+        (self.root / "runs/other/published" / name).write_bytes(other)
+        self.converted.write_bytes(other)
+        self.verify(0, "whole file", "rebuild", "run1")
+        code, output = self.add()
+        self.assertNotEqual(code, 0, output)
+        for text in ("do not belong to this result", "_data/files.yml: sample-voice q4_0", "-sample-voice/README.md"):
+            self.assertIn(text, output)
+        self.assertFalse(self.pushed())
+        self.assertEqual(self.git("-C", str(self.site), "status", "--porcelain"), held)   # nothing was added or lost
+        # Set aside, as the message says: now only the second result goes live.
+        self.git("-C", str(self.site), "stash", "push", "--quiet", "--include-untracked")
+        code, output = self.add()
+        self.assertEqual(code, 0, output)
+        shown = self.git("-C", str(self.origin), "show", "--format=", "main")
+        self.assertIn("other-voice", shown)
+        self.assertNotIn("sample-voice", shown)
+
+    def test_held_result_can_be_edited_and_published_later(self):
+        self.assertEqual(self.add(answer="")[0], 0)
+        page = next((self.site / "results").glob("*-sample-voice")) / "README.md"
+        page.write_text(page.read_text() + "\nA hand-written line.\n")
+        code, output = self.add()
+        self.assertEqual(code, 0, output)
+        self.assertIn("A hand-written line.", self.git("-C", str(self.origin), "show", "--format=", "main"))
+
+    def test_leftovers_that_appear_during_the_preview_are_refused(self):
+        def leave():
+            (self.site / "results/other").mkdir()
+            (self.site / "results/other/README.md").write_text("held\n")
+        code, output = self.add(leave)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("results/other/README.md", output)
+        self.assertFalse(self.pushed())
+
+    def test_unpushed_commit_is_refused(self):
+        self.git("-C", str(self.site), "commit", "--quiet", "--allow-empty", "-m", "not online yet")
+        code, output = self.add()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("not online yet", output)
+        self.assertFalse(self.pushed())
 
     def test_changed_settings_are_refused(self):
         conf = self.root / "models/fixture.conf"

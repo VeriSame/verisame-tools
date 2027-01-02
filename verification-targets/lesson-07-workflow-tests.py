@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -27,7 +28,7 @@ class WorkflowFailureChecks(unittest.TestCase):
             (self.root / name).write_text("# disposable test placeholder\n")
         (self.root / "models/fixture.conf").write_text(
             'WORK_NAME="fixture"\nNAME="fixture"\nQUANTS="Q4_K_M"\n'
-            'MODEL_DIR="/models"\nLLAMA_TAG="b11845"\n'
+            'MODEL_DIR="/models"\nLLAMA_TAG="b11845"\nLLAMA_COMMIT="c0ffee"\n'
         )
         self.work = self.root / "runs/fixture"
         for directory in ("inputs", "published", "recipes", "image/context"):
@@ -46,7 +47,7 @@ class WorkflowFailureChecks(unittest.TestCase):
         records = {
             "Containerfile": b"# original image build instructions\n",
             "llama-quant.cpp": b"// original compiled source\n",
-            "environment.txt": b"original image environment\n",
+            "environment.txt": b"original image environment\nllama.cpp commit: c0ffee\n",
         }
         manifest = []
         for name, contents in records.items():
@@ -116,6 +117,43 @@ class WorkflowFailureChecks(unittest.TestCase):
         self.assertIn("the recipe for Q4_K_M is empty", self.run_rebuild())
         self.assertFalse(self.marker.exists())
 
+    def test_changed_llama_commit_needs_setup_again(self):
+        conf = self.root / "models/fixture.conf"
+        conf.write_text(conf.read_text().replace("c0ffee", "c0ffee2"))
+        self.assertIn("run setup again", self.run_rebuild())
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.work / "trial").exists())   # the run name is still free
+
+    def test_missing_recipe_is_error_not_mismatch(self):
+        (self.work / "recipes/Q4_K_M.txt").unlink()
+        self.assertIn("unexpected failure (exit 1), no verdict", self.run_rebuild())
+        self.assertFalse(self.marker.exists())
+
+    def test_missing_setting_is_error_not_mismatch(self):
+        conf = self.root / "models/fixture.conf"
+        conf.write_text(conf.read_text().replace('MODEL_DIR="/models"\n', ""))
+        self.assertIn("no verdict", self.run_rebuild())
+        self.assertFalse(self.marker.exists())
+
+    def test_real_verdicts_keep_their_exit_codes(self):
+        """A finished comparison still gives 0, 3 or 1, and "same" still gives 0 or 1."""
+        gguf = runpy.run_path(str(PROJECT / "verification-targets/convert-tests.py"))["tiny_gguf"]
+        good = gguf()
+        (self.work / "published/fixture-Q4_K_M.gguf").write_bytes(good)
+        podman = self.root / "bin/podman"
+        podman.write_text(podman.read_text().replace("b'partial dummy output'", "Path(os.environ['LESSON07_MADE']).read_bytes()"))
+        made = self.root / "made.gguf"
+        self.environment.update(LESSON07_FAKE_EXIT="0", LESSON07_WRITE_OUTPUT="1", LESSON07_MADE=str(made))
+
+        def script(*args):
+            return subprocess.run(["bash", str(self.root / "verify-gguf.sh"), args[0], "fixture", *args[1:]], cwd=self.root,
+                                  env=self.environment, capture_output=True, text=True, timeout=15).returncode
+        for run, data, code in (("whole", good, 0), ("label", gguf("edited"), 3), ("tensor", good[:-1] + b"x", 1)):
+            made.write_bytes(data)
+            self.environment["LESSON07_OUTPUT"] = str(self.work / run / "fixture-Q4_K_M.gguf")
+            self.assertEqual(script("rebuild", run, "recipe"), code)
+        self.assertEqual([script("test", "whole"), script("same", "whole", "whole"), script("same", "whole", "tensor")], [0, 0, 1])
+
     def test_failed_container_preserves_partial_output(self):
         self.environment["LESSON07_WRITE_OUTPUT"] = "1"
         self.assertIn("REBUILD FAILED (exit 7)", self.run_rebuild())
@@ -152,6 +190,11 @@ class WorkflowFailureChecks(unittest.TestCase):
     def test_missing_image_evidence_stops_before_quantizer(self):
         (self.evidence / "Containerfile").unlink()
         self.assertIn("could not export image build evidence", self.run_rebuild())
+        self.assertFalse(self.marker.exists())
+
+    def test_unreadable_build_details_stop_before_quantizer(self):
+        (self.evidence / "environment.txt").unlink()
+        self.assertIn("could not read the container's build details", self.run_rebuild())
         self.assertFalse(self.marker.exists())
 
 

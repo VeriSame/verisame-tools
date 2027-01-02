@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuild a published GGUF file by running a named conversion script on its stated inputs, and compare the two.
+# Rebuild a published GGUF or safetensors file by running a named conversion script on its stated inputs, and compare the two.
 #
 #   verify-convert.sh setup   MODEL                  download and check the files, build the container
 #   verify-convert.sh rebuild MODEL RUN ["REASON"]   convert and compare; REASON says why you try this run
@@ -13,9 +13,12 @@
 set -Eeuo pipefail
 # Any command that fails unexpectedly is an error (2). It must never look like "a tensor differs" (1).
 trap 'echo "ERROR: unexpected failure at line $LINENO" >&2; exit 2' ERR
+# The line above does not see a missing setting. So also check at every exit: only a finished comparison may give 1 or 3.
+VERDICT=""
+trap 'code=$?; [ -n "$VERDICT" ] || [ "$code" -eq 0 ] || [ "$code" -eq 2 ] \
+  || { echo "ERROR: unexpected failure (exit $code), no verdict" >&2; exit 2; }' EXIT
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CHECKER="$PROJECT/tools/ggufcheck.py"
 # Podman gets its own private storage here, separate from the images and containers of any other work.
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/verisame"
 PODMAN=(podman --cgroup-manager=cgroupfs --root "$PROJECT/.podman/storage"
@@ -74,9 +77,16 @@ setup() {
     mv "$WORK/$path.part" "$WORK/$path"
     hash_ok "$path" || die "wrong hash: $path"
   done <<< "$DOWNLOADS"
+  while read -r path url; do   # our own files: here "url" is a path inside this project
+    [ -n "$path" ] || continue
+    mkdir -p "$(dirname "$WORK/$path")"
+    cp "$PROJECT/$url" "$WORK/$path"
+    hash_ok "$path" || die "wrong hash: $url. If you changed it on purpose, update $CONF"
+  done <<< "${LOCAL_FILES:-}"
 
   echo "== 2/3 Unpack and check the inputs"
   while read -r packed path; do
+    [ -n "$packed" ] || continue
     if hash_ok "$path"; then echo "$path: already here"; continue; fi
     mkdir -p "$(dirname "$WORK/$path")"
     gzip --decompress --stdout "$WORK/$packed" > "$WORK/$path" || die "could not unpack $packed"
@@ -97,7 +107,7 @@ setup() {
 }
 
 rebuild() {
-  local run="$1" reason="$2" dir="$WORK/$1" file="$NAME-$QUANTS.gguf" log image code=0 warned=0 path command mounts=()
+  local run="$1" reason="$2" dir="$WORK/$1" file="$NAME-$QUANTS.$EXT" log image code=0 warned=0 path command mounts=()
   check_run_name "$run"
   [ -s "$WORK/image/id.txt" ] || die "run setup first"
   check_hashes || die "a file has changed since setup, see above"
@@ -141,12 +151,12 @@ rebuild() {
   finish "$dir" "$code"
 }
 
-finish() { echo "finished, exit code $2" > "$1/used/status.txt"; exit "$2"; }
+finish() { echo "finished, exit code $2" > "$1/used/status.txt"; VERDICT=1; exit "$2"; }
 
 tamper_test() {
   local dir="$WORK/$1" ours copy code=0
   check_run_name "$1"
-  ours="$dir/$NAME-$QUANTS.gguf"; copy="$dir/$NAME-$QUANTS.tampered.gguf"
+  ours="$dir/$NAME-$QUANTS.$EXT"; copy="$dir/$NAME-$QUANTS.tampered.$EXT"
   [ -s "$ours" ] || die "$1 has no rebuilt file"
   python3 "$CHECKER" tamper "$ours" "$copy" || die "could not make the changed copy"
   compare_logged "$dir/$QUANTS-tamper-test.txt" "$ours" "$copy" || code=$?
@@ -156,14 +166,14 @@ tamper_test() {
 }
 
 same() {
-  local one="$WORK/$1/$NAME-$QUANTS.gguf" two="$WORK/$2/$NAME-$QUANTS.gguf" code=0
+  local one="$WORK/$1/$NAME-$QUANTS.$EXT" two="$WORK/$2/$NAME-$QUANTS.$EXT" code=0
   check_run_name "$1"; check_run_name "$2"
   [ "$1" != "$2" ] || die "name two different runs"
   sha256sum "$one" "$two" || die "a rebuilt file is missing"
   cmp --silent "$one" "$two" || code=$?
   case "$code" in
     0) echo "$QUANTS: SAME" ;;
-    1) echo "$QUANTS: DIFFERENT, our own process is not repeatable yet"; exit 1 ;;
+    1) echo "$QUANTS: DIFFERENT, our own process is not repeatable yet"; VERDICT=1; exit 1 ;;
     *) die "the two files could not be compared" ;;
   esac
 }
@@ -175,6 +185,12 @@ CONF="$PROJECT/models/$2.conf"
 # shellcheck source=/dev/null
 . "$CONF"
 [ "${METHOD:-}" = convert ] || die "$2 is not a conversion check; use verify-gguf.sh"
+EXT="${EXT:-gguf}"   # the kind of file, and the checker that can read it
+case "$EXT" in
+  gguf)        CHECKER="$PROJECT/tools/ggufcheck.py" ;;
+  safetensors) CHECKER="$PROJECT/tools/safetensorscheck.py" ;;
+  *)           die "no checker for .$EXT files" ;;
+esac
 [[ "$QUANTS" != *" "* ]] || die "this script handles one file per settings file"
 WORK="$PROJECT/runs/$WORK_NAME"
 mkdir -p "$WORK"

@@ -14,6 +14,7 @@
 !/tools/
 /tools/*
 !/tools/ggufcheck.py
+!/tools/safetensorscheck.py
 !/tools/count/
 /tools/count/*
 !/tools/count/*.py

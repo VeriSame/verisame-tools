@@ -13,6 +13,10 @@
 # Exit codes of "convert" (the worst result of all its files):
 #   0 whole file matches   3 only tensors match   1 a tensor differs   2 error
 set -euo pipefail
+# Only a finished comparison may exit with 1 or 3. Any other failure, also a missing setting, is an error (2).
+VERDICT=""
+trap 'code=$?; [ -n "$VERDICT" ] || [ "$code" -eq 0 ] || [ "$code" -eq 2 ] \
+  || { echo "ERROR: unexpected failure (exit $code), no verdict" >&2; exit 2; }' EXIT
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECKER="$PROJECT/tools/ggufcheck.py"
@@ -101,13 +105,23 @@ setup() {
 }
 
 convert() {
-  local dir="$WORK/$1" worst=0 code name target hash options suffix
+  local dir="$WORK/$1" worst=0 code name target hash options suffix threads=()
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad RUN name"
   [ -s "$WORK/image/id.txt" ] || die "run setup first"
   [ -e "$dir" ] && die "$dir already exists: choose a new RUN name"
+  # setup read this file from the container. The settings file may have changed since then.
+  grep -qxF "llama.cpp commit: $LLAMA_COMMIT" "$WORK/image/environment.txt" \
+    || die "the container was not built with llama.cpp commit $LLAMA_COMMIT, which $CONF names; run setup again"
   ( cd "$WORK" && sha256sum --check --quiet SHA256SUMS.original ) || die "the original files changed since setup"
+  # The converter calculates a few numbers, and the number of processor threads can change how they are rounded.
+  if [ -n "${THREADS:-}" ]; then
+    [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "THREADS must be a whole number in $CONF"
+    threads=(--env "OMP_NUM_THREADS=$THREADS" --env "MKL_NUM_THREADS=$THREADS")
+  fi
   mkdir -p "$dir/used" || die "could not make $dir"
   cp "${BASH_SOURCE[0]}" "$CHECKER" "$CONF" "$WORK/image/environment.txt" "$dir/used/" || die "could not save what was used"
+  { echo "processor threads: ${THREADS:-not set, chosen by the software}"; echo "processors on this computer: $(nproc)"
+    grep -m1 'model name' /proc/cpuinfo || true; } | tee "$dir/used/processor.txt"
   suffix=""   # the first file keeps the plain report names, which add-result.py looks for
   while read -r name target hash options; do
     code=0
@@ -115,7 +129,7 @@ convert() {
     echo "$hash  $WORK/$target" | sha256sum --check --status || die "the publisher's file changed since setup: $target"
     echo "== Convert $name (no network, original mounted read-only)"
     # shellcheck disable=SC2086   # the options are separate words on purpose
-    "${LOW[@]}" "${PODMAN[@]}" run --rm --pull=never --network=none \
+    "${LOW[@]}" "${PODMAN[@]}" run --rm --pull=never --network=none "${threads[@]}" \
       -v "$WORK/original:$ORIG_DIR:ro,Z" -v "$dir:/out:Z" "$(cat "$WORK/image/id.txt")" \
       /venv/bin/python /src/convert_hf_to_gguf.py "$ORIG_DIR" $options --outfile "/out/$name" < /dev/null \
       > "$dir/convert$suffix.log" 2>&1 || die "conversion failed, see $dir/convert$suffix.log"
@@ -133,6 +147,7 @@ convert() {
     esac
     suffix="-next"
   done <<< "$CONVERSIONS"
+  VERDICT=1
   return "$worst"
 }
 
@@ -148,6 +163,7 @@ same() {
       *) die "the two files could not be compared" ;;
     esac
   done <<< "$CONVERSIONS"
+  VERDICT=1
   return "$result"
 }
 
